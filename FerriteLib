@@ -14,7 +14,6 @@
 
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
-local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local LocalizationService = game:GetService("LocalizationService")
 
@@ -143,12 +142,6 @@ local function firstChar(text)
 	return string.sub(text, 1, (nextPos or (#text + 1)) - 1)
 end
 
-local function springStep(position, velocity, target, stiffness, damping, dt)
-	velocity += (stiffness * (target - position) - damping * velocity) * dt
-	position += velocity * dt
-	return position, velocity
-end
-
 local RegionToLanguage = { ID = "id", TH = "th", PH = "fil" }
 local LocaleToLanguage = { id = "id", th = "th", fil = "fil", tl = "fil", en = "en" }
 
@@ -161,7 +154,6 @@ local function pickLanguage(region, localeId)
 	return LocaleToLanguage[prefix] or "en"
 end
 
-Library.Util.springStep = springStep
 Library.Util.snapValue = snapValue
 Library.Util.toHex = toHex
 Library.Util.parseHex = parseHex
@@ -2223,57 +2215,16 @@ function Window:SetToggleKey(key)
 	self.ToggleKey = toKeyCode(key) or self.ToggleKey
 end
 
--- Jelly open/close: a damped spring drives a scale with overshoot and a small sway.
--- The window keeps its centre fixed while scaling (it is anchored top-left).
-function Window:_animate(opening, startScale)
-	local root, scale = self._root, self._scale
-	if self._animConn then
-		self._animConn:Disconnect()
-	else
-		self._restPos = root.Position
-	end
-	local target = opening and 1 or 0
-	local stiffness, damping = 320, 11
-	if not opening then
-		stiffness, damping = 420, 34
-	end
-	local x = startScale or scale.Scale
-	local v = 0
-	root.Visible = true
-	scale.Scale = math.max(x, 0.001)
-	self._animConn = RunService.Heartbeat:Connect(function(dt)
-		x, v = springStep(x, v, target, stiffness, damping, math.min(dt, 1 / 30))
-		local s = math.max(x, 0.001)
-		scale.Scale = s
-		root.Rotation = opening and (x - 1) * 14 or 0
-		local rest = self._restPos
-		local w, h = root.Size.X.Offset, root.Size.Y.Offset
-		root.Position = UDim2.fromOffset(rest.X.Offset + (1 - s) * w / 2, rest.Y.Offset + (1 - s) * h / 2)
-		local settled = opening and math.abs(x - 1) < 0.002 and math.abs(v) < 0.02
-		local gone = (not opening) and x < 0.06
-		if settled or gone then
-			self._animConn:Disconnect()
-			self._animConn = nil
-			root.Position = rest
-			root.Rotation = 0
-			scale.Scale = 1
-			self._restPos = nil
-			root.Visible = opening
-		end
-	end)
-end
-
 function Window:Show()
 	self.Visible = true
+	self._root.Visible = true
 	self._float.Visible = false
-	local start = self._root.Visible and self._scale.Scale or 0.55
-	self:_animate(true, start)
 end
 
 function Window:Hide(silent)
 	self.Visible = false
+	self._root.Visible = false
 	self._float.Visible = true
-	self:_animate(false)
 	if not silent and not self._hintShown then
 		self._hintShown = true
 		Library:Notify({
@@ -2314,7 +2265,7 @@ function Window:SelectTab(tab)
 end
 
 function Window:_applyCompact()
-	local compact = self._root.Size.X.Offset < COMPACT_BELOW
+	local compact = self._root.AbsoluteSize.X < COMPACT_BELOW
 	if self._compact == compact then
 		return
 	end
@@ -2332,9 +2283,6 @@ function Window:Destroy()
 		connection:Disconnect()
 	end
 	table.clear(self._conns)
-	if self._animConn then
-		self._animConn:Disconnect()
-	end
 	self._root:Destroy()
 	self._float:Destroy()
 	local index = table.find(Library._windows, self)
@@ -2567,7 +2515,6 @@ function Library:CreateWindow(cfg)
 	corner(root, R.lg)
 	stroke(root, Theme.Stroke, 1)
 	self._root = root
-	self._scale = make("UIScale", { Scale = 1, Parent = root })
 
 	-- Top bar
 	local topbar = make("Frame", { Name = "Topbar", Size = UDim2.new(1, 0, 0, TOPBAR_H), Active = true, Parent = root })
@@ -2728,11 +2675,11 @@ function Library:CreateWindow(cfg)
 		self._dragStart = root.Position
 	end, function(dx, dy)
 		local start = self._dragStart
-		local x, y = clampWindowPosition(start.X.Offset + dx, start.Y.Offset + dy, root.Size.X.Offset, viewport())
+		local x, y = clampWindowPosition(start.X.Offset + dx, start.Y.Offset + dy, root.AbsoluteSize.X, viewport())
 		root.Position = UDim2.fromOffset(x, y)
 	end)
 	makeDraggable(self, grip, function()
-		self._resizeStart = Vector2.new(root.Size.X.Offset, root.Size.Y.Offset)
+		self._resizeStart = root.AbsoluteSize
 		self._maximized = false
 	end, function(dx, dy)
 		local start = self._resizeStart
@@ -2746,7 +2693,7 @@ function Library:CreateWindow(cfg)
 	end)
 	self:_connect(gui:GetPropertyChangedSignal("AbsoluteSize"), function()
 		local limit = viewport()
-		local size = Vector2.new(root.Size.X.Offset, root.Size.Y.Offset)
+		local size = root.AbsoluteSize
 		local newWidth = math.min(size.X, math.max(MIN_W, limit.X - 16))
 		local newHeight = math.min(size.Y, math.max(MIN_H, limit.Y - 16))
 		root.Size = UDim2.fromOffset(newWidth, newHeight)
@@ -2765,7 +2712,7 @@ function Library:CreateWindow(cfg)
 			root.Position = self._restorePosition
 		else
 			self._maximized = true
-			self._restoreSize = UDim2.fromOffset(root.Size.X.Offset, root.Size.Y.Offset)
+			self._restoreSize = UDim2.fromOffset(root.AbsoluteSize.X, root.AbsoluteSize.Y)
 			self._restorePosition = root.Position
 			root.Size = UDim2.fromOffset(limit.X - 16, limit.Y - 16)
 			root.Position = UDim2.fromOffset(8, 8)
@@ -2788,7 +2735,6 @@ function Library:CreateWindow(cfg)
 	if cfg.LanguageTab ~= false then
 		self:_buildLanguageTab()
 	end
-	self:_animate(true, 0.55)
 	return self
 end
 
