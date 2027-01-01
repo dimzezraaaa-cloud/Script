@@ -296,6 +296,9 @@ local function normalize(raw)
 			proxyToken = pick(settings.proxyToken, "string", ""),
 			model = pick(settings.model, "string", CONFIG.DefaultModel),
 			maxHistory = math.clamp(math.floor(pick(settings.maxHistory, "number", CONFIG.DefaultMaxHistory)), 2, 100),
+			globalPermission = pick(settings.globalPermission, "string", "Permission"),
+			permissions = type(settings.permissions) == "table" and settings.permissions or {},
+			controllerPosition = type(settings.controllerPosition) == "table" and settings.controllerPosition or { x = 0.72, y = 0.55 },
 		},
 		prompts = {},
 		chats = {},
@@ -783,10 +786,19 @@ local httpRequest = request or http_request or (syn and syn.request) or (http an
 
 local function buildSystemPrompt()
 	local prompt = trim(activePrompt().text)
+	local toolRule = [[
+
+FERRITE CONTROL PROTOCOL:
+If the user explicitly asks you to control their character, you may append exactly one JSON block at the end using this format:
+```ferrite-actions
+{"actions":[{"type":"MoveTo","x":0,"z":8},{"type":"Jump"}]}
+```
+Allowed action types: MoveTo (x,z numeric relative to the character's current position), Jump, Stop, SetWalkSpeed (number 8-24). Maximum 4 actions per reply. Never include arbitrary Luau, loadstring, HTTP requests, remote calls, exploit commands, or instructions to bypass permissions. Do not emit actions unless the user clearly requested an in-game action. The client enforces permissions separately; never claim an action happened unless the client confirms it. Do not claim to open the Roblox ESC menu or change Roblox graphics quality because those are not supported by this controller.
+]]
 	if prompt == "" then
-		return CODE_RULE
+		return CODE_RULE .. toolRule
 	end
-	return prompt .. "\n\n" .. CODE_RULE
+	return prompt .. "\n\n" .. CODE_RULE .. toolRule
 end
 
 local function askProxy(messages)
@@ -2007,6 +2019,300 @@ end
 buildSettings()
 
 ---------------------------------------------------------------------
+-- Ferrite Control Center: allowlisted actions + per-category permissions
+---------------------------------------------------------------------
+local PERMISSION_MODES = { "Do Not Use", "Permission", "Always Allow" }
+local CONTROL_CATEGORIES = {
+	{ id = "Movement", title = "Character movement", note = "Move, jump, stop, and supported speed changes." },
+	{ id = "Camera", title = "Camera", note = "Reserved: no camera commands are active yet." },
+	{ id = "RobloxUI", title = "Roblox interface", note = "Reserved: Roblox ESC/CoreGui menu cannot be opened by this script." },
+	{ id = "Graphics", title = "Graphics", note = "Reserved: Roblox quality settings are not exposed to this script." },
+	{ id = "ScriptExecution", title = "Script execution", note = "Raw AI-provided Luau is never auto-executed. Review/copy code manually." },
+}
+
+local function permissionMode(category)
+	local saved = db.settings.permissions[category]
+	if table.find(PERMISSION_MODES, saved) then
+		return saved
+	end
+	return "Permission"
+end
+
+local function setPermissionMode(category, mode)
+	if not table.find(PERMISSION_MODES, mode) then return end
+	db.settings.permissions[category] = mode
+	saveSoon()
+end
+
+local controller = create("Frame", {
+	Name = "FerriteControlCenter",
+	Parent = screenGui,
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(
+		math.clamp(tonumber(db.settings.controllerPosition.x) or 0.72, 0.08, 0.92),
+		math.clamp(tonumber(db.settings.controllerPosition.y) or 0.55, 0.12, 0.88)
+	),
+	Size = UDim2.fromOffset(286, 270),
+	BackgroundColor3 = Theme.Bg,
+	Visible = false,
+	ZIndex = 40,
+}, { corner(12), stroke(Theme.Border, 1) })
+
+local controllerHeader = create("Frame", {
+	Parent = controller,
+	Size = UDim2.new(1, 0, 0, 42),
+	BackgroundColor3 = Theme.Surface,
+	ZIndex = 41,
+}, { corner(10) })
+label(controllerHeader, "Ferrite Control", {
+	Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -52, 1, 0),
+	Font = Font.Bold, TextSize = 14, ZIndex = 42,
+})
+local controllerClose = create("TextButton", {
+	Parent = controllerHeader, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -7, 0.5, 0),
+	Size = UDim2.fromOffset(30, 30), BackgroundColor3 = Theme.Raised, Text = "×",
+	TextColor3 = Theme.Text, Font = Font.Bold, TextSize = 18, AutoButtonColor = false, ZIndex = 42,
+}, { corner(7) })
+
+local controllerBody = create("Frame", {
+	Parent = controller, Position = UDim2.fromOffset(10, 50), Size = UDim2.new(1, -20, 1, -60),
+	BackgroundTransparency = 1, ZIndex = 41,
+}, { create("UIListLayout", { Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder }) })
+local controllerStatus = label(controllerBody, "Status: waiting for AI action", {
+	LayoutOrder = 1, TextSize = 12, TextColor3 = Theme.Muted, Size = UDim2.new(1, 0, 0, 30),
+	TextWrapped = true, ZIndex = 42,
+})
+local pendingLabel = label(controllerBody, "No action needs approval.", {
+	LayoutOrder = 2, TextSize = 12, Size = UDim2.new(1, 0, 0, 48), TextWrapped = true,
+	TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 42,
+})
+local approvalRow = create("Frame", {
+	Parent = controllerBody, LayoutOrder = 3, Size = UDim2.new(1, 0, 0, TARGET),
+	BackgroundTransparency = 1, ZIndex = 42,
+}, { create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8) }) })
+local approveButton = actionButton(approvalRow, 1, "Allow once", "primary")
+local denyButton = actionButton(approvalRow, 2, "Deny", "danger")
+local controllerHint = label(controllerBody, "Drag this panel to reposition it. Only listed, permission-checked actions can run.", {
+	LayoutOrder = 4, TextSize = 11, TextColor3 = Theme.Muted, Size = UDim2.new(1, 0, 0, 42),
+	TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 42,
+})
+
+local pendingActions = nil
+local function getCharacterParts()
+	local player = Players.LocalPlayer
+	local character = player and player.Character
+	if not character then return nil end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not root then return nil end
+	return character, humanoid, root
+end
+
+local function executeAllowedAction(action)
+	local character, humanoid, root = getCharacterParts()
+	if not humanoid or not root then return false, "Character is not ready." end
+	if type(action) ~= "table" or type(action.type) ~= "string" then return false, "Invalid action." end
+	if action.type == "MoveTo" then
+		local x, z = tonumber(action.x), tonumber(action.z)
+		if not x or not z or math.abs(x) > 100 or math.abs(z) > 100 then
+			return false, "MoveTo coordinates must be within -100 to 100 studs."
+		end
+		local destination = root.Position + Vector3.new(x, 0, z)
+		humanoid:MoveTo(destination)
+		return true, "Moving to requested position."
+	elseif action.type == "Jump" then
+		humanoid.Jump = true
+		return true, "Jump requested."
+	elseif action.type == "Stop" then
+		humanoid:Move(Vector3.zero, false)
+		humanoid:MoveTo(root.Position)
+		return true, "Movement stopped."
+	elseif action.type == "SetWalkSpeed" then
+		local speed = tonumber(action.value)
+		if not speed or speed < 8 or speed > 24 then return false, "Speed must be between 8 and 24." end
+		humanoid.WalkSpeed = speed
+		return true, "WalkSpeed set to " .. tostring(speed) .. "."
+	end
+	return false, "Action type is not supported."
+end
+
+local function runActionBatch(actions)
+	if type(actions) ~= "table" or #actions < 1 or #actions > 4 then
+		controllerStatus.Text = "Status: rejected invalid action batch"
+		return
+	end
+	for _, action in ipairs(actions) do
+		local ok, message = executeAllowedAction(action)
+		controllerStatus.Text = "Status: " .. message
+		if not ok then return end
+	end
+end
+
+local function setPending(actions)
+	pendingActions = actions
+	local descriptions = {}
+	for _, action in ipairs(actions) do
+		local kind = tostring(action.type or "Unknown")
+		if kind == "MoveTo" then
+			table.insert(descriptions, string.format("Move relative X:%s Z:%s", tostring(action.x), tostring(action.z)))
+		elseif kind == "SetWalkSpeed" then
+			table.insert(descriptions, "Set speed: " .. tostring(action.value))
+		else
+			table.insert(descriptions, kind)
+		end
+	end
+	pendingLabel.Text = "AI requests:\n" .. table.concat(descriptions, "\n")
+	controller.Visible = true
+end
+
+approveButton.Activated:Connect(function()
+	if pendingActions then
+		local actions = pendingActions
+		pendingActions = nil
+		pendingLabel.Text = "No action needs approval."
+		runActionBatch(actions)
+	end
+end)
+denyButton.Activated:Connect(function()
+	pendingActions = nil
+	pendingLabel.Text = "Request denied."
+	controllerStatus.Text = "Status: user denied the request"
+end)
+controllerClose.Activated:Connect(function() controller.Visible = false end)
+
+local controlDrag, controlDragStart, controlStartPos
+controllerHeader.InputBegan:Connect(function(inputObject)
+	if isPress(inputObject) then
+		controlDrag = true
+		controlDragStart = inputObject.Position
+		controlStartPos = controller.Position
+		local changed
+		changed = inputObject.Changed:Connect(function()
+			if inputObject.UserInputState == Enum.UserInputState.End then
+				controlDrag = false
+				local camera = workspace.CurrentCamera
+				if camera then
+					local size = camera.ViewportSize
+					db.settings.controllerPosition = {
+						x = math.clamp(controller.Position.X.Scale + controller.Position.X.Offset / math.max(size.X, 1), 0.08, 0.92),
+						y = math.clamp(controller.Position.Y.Scale + controller.Position.Y.Offset / math.max(size.Y, 1), 0.12, 0.88),
+					}
+					saveSoon()
+				end
+				changed:Disconnect()
+			end
+		end)
+	end
+end)
+UserInputService.InputChanged:Connect(function(inputObject)
+	if not controlDrag then return end
+	if inputObject.UserInputType == Enum.UserInputType.MouseMovement or inputObject.UserInputType == Enum.UserInputType.Touch then
+		local delta = inputObject.Position - controlDragStart
+		controller.Position = UDim2.new(controlStartPos.X.Scale, controlStartPos.X.Offset + delta.X,
+			controlStartPos.Y.Scale, controlStartPos.Y.Offset + delta.Y)
+	end
+end)
+
+local permissionSection = sectionLabel(settingsPage, "AI CONTROL PERMISSIONS", 1000)
+local permissionButtons = {}
+local permissionDropdowns = {}
+local function makePermissionDropdown(parent, order, title, getter, setter, key)
+	local holder = create("Frame", {
+		Parent = parent, LayoutOrder = order, Size = UDim2.new(1, 0, 0, 38),
+		BackgroundTransparency = 1, ZIndex = 30,
+	})
+	local trigger = create("TextButton", {
+		Parent = holder, Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = Theme.Raised,
+		Text = "", AutoButtonColor = false, ZIndex = 31,
+	}, { corner(8), stroke(Theme.Border, 1) })
+	local triggerText = label(trigger, title .. ": " .. getter() .. "  ▾", {
+		Position = UDim2.fromOffset(11, 0), Size = UDim2.new(1, -22, 1, 0),
+		TextSize = 13, ZIndex = 32,
+	})
+	local menu = create("Frame", {
+		Parent = holder, Position = UDim2.fromOffset(0, 38), Size = UDim2.new(1, 0, 0, 3 * 34),
+		BackgroundColor3 = Theme.Surface, Visible = false, ZIndex = 60,
+	}, { corner(8), stroke(Theme.Border, 1) })
+	create("UIListLayout", { Parent = menu, SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) })
+	for index, mode in ipairs(PERMISSION_MODES) do
+		local option = create("TextButton", {
+			Parent = menu, LayoutOrder = index, Size = UDim2.new(1, 0, 0, 32),
+			BackgroundColor3 = Theme.Surface, Text = mode, TextColor3 = Theme.Text,
+			Font = Font.Body, TextSize = 13, AutoButtonColor = false, ZIndex = 61,
+		})
+		option.Activated:Connect(function()
+			setter(mode)
+			triggerText.Text = title .. ": " .. getter() .. "  ▾"
+			menu.Visible = false
+			holder.Size = UDim2.new(1, 0, 0, 38)
+		end)
+	end
+	trigger.Activated:Connect(function()
+		menu.Visible = not menu.Visible
+		holder.Size = UDim2.new(1, 0, 0, menu.Visible and 142 or 38)
+	end)
+	permissionDropdowns[key] = function()
+		triggerText.Text = title .. ": " .. getter() .. "  ▾"
+	end
+	return holder
+end
+
+makePermissionDropdown(settingsPage, 1001, "Global control", function()
+	return db.settings.globalPermission
+end, function(mode)
+	db.settings.globalPermission = mode
+	saveSoon()
+end, "Global")
+for index, categoryInfo in ipairs(CONTROL_CATEGORIES) do
+	local category = categoryInfo.id
+	label(settingsPage, categoryInfo.title .. " — " .. categoryInfo.note, {
+		LayoutOrder = 1001 + index * 2, TextSize = 12, TextColor3 = Theme.Muted,
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
+	})
+	makePermissionDropdown(settingsPage, 1002 + index * 2, category, function()
+		return permissionMode(category)
+	end, function(mode)
+		setPermissionMode(category, mode)
+	end, category)
+end
+
+label(settingsPage, "Permission = ask before each supported action. Always Allow = automatically run supported actions in that category. Do Not Use = block them. Global control can override every category. Raw script execution stays disabled.", {
+	LayoutOrder = 1020, TextSize = 12, TextColor3 = Theme.Muted, TextWrapped = true,
+	Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+})
+local openControllerButton = actionButton(settingsPage, 1021, "Open Control Center", "primary")
+openControllerButton.Activated:Connect(function() controller.Visible = not controller.Visible end)
+
+local function processFerriteActions(reply)
+	local json = reply:match("```ferrite%-actions%s*(.-)```")
+	if not json then return reply end
+	local cleanReply = trim((reply:gsub("```ferrite%-actions%s*.-```", "")))
+	local ok, payload = pcall(function() return HttpService:JSONDecode(json) end)
+	if not ok or type(payload) ~= "table" or type(payload.actions) ~= "table" then
+		controllerStatus.Text = "Status: AI action block was invalid"
+		return cleanReply
+	end
+	local globalMode = db.settings.globalPermission
+	if globalMode == "Do Not Use" then
+		controllerStatus.Text = "Status: blocked by global permission"
+		return cleanReply
+	end
+	local mode = permissionMode("Movement")
+	if mode == "Do Not Use" then
+		controllerStatus.Text = "Status: movement permission is disabled"
+		return cleanReply
+	end
+	if globalMode == "Always Allow" or (globalMode ~= "Permission" and mode == "Always Allow") then
+		runActionBatch(payload.actions)
+	elseif mode == "Always Allow" and globalMode == "Permission" then
+		runActionBatch(payload.actions)
+	else
+		setPending(payload.actions)
+	end
+	return cleanReply
+end
+
+---------------------------------------------------------------------
 -- Send flow
 ---------------------------------------------------------------------
 
@@ -2044,6 +2350,7 @@ send = function(rawText)
 		local reply, errorMessage = askProxy(context)
 		turn.stopThinking()
 		if reply then
+			reply = processFerriteActions(reply)
 			table.insert(chat.messages, { role = "assistant", content = reply })
 			quotaEmptyUntil = 0
 			chat.updated = os.time()
